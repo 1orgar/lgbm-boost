@@ -35,11 +35,11 @@ shrinkage=1
 
 Tree=1
 num_leaves=3
-num_cat=0
+num_cat=1
 split_feature=3 0
 split_gain=4.0 2.0
-threshold=1.0 -1.0
-decision_type=6 10
+threshold=0 -1.0
+decision_type=9 10
 left_child=1 -2
 right_child=-1 -3
 leaf_value=0.4 -0.3 0.2
@@ -48,6 +48,8 @@ leaf_count=15 15 10
 internal_value=0 0
 internal_weight=40 25
 internal_count=40 25
+cat_boundaries=0 2
+cat_threshold=21 4
 is_linear=0
 shrinkage=1
 
@@ -63,8 +65,10 @@ def test_wheel_standalone_binary_and_isa_consistency() -> None:
 
     rng = np.random.default_rng(42)
     X = rng.normal(size=(257, 4)).astype(np.float64)
+    X[:, 3] = rng.integers(-2, 50, size=257).astype(np.float64)
     X[0, 0] = np.nan
-    X[1, 3] = 0.0
+    X[1, 3] = np.nan
+    X[2, 3] = -0.5
 
     p_auto = fb.predict(X, num_threads=2)
     p_f32 = fb.predict(X, num_threads=2, dtype=np.float32)

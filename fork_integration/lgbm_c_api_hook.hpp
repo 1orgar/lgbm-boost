@@ -2,8 +2,9 @@
 
 // Drop-in integration header for LightGBM's src/c_api.cpp (Stage 4 Fork Integration).
 // Lazily compiles FastEnsembleScorer inside LightGBM::Booster and intercepts dense
-// row-major batch calls in LGBM_BoosterPredictForMat with 100% transparent fallback
-// for categorical trees, linear trees, SHAP (pred_contrib), leaf indices, or early stopping.
+// row-major batch calls in LGBM_BoosterPredictForMat (supporting both numerical and
+// categorical trees) with 100% transparent fallback for linear trees, SHAP (pred_contrib),
+// leaf indices, or early stopping.
 
 #include <LightGBM/boosting.h>
 #include <LightGBM/c_api.h>

@@ -76,6 +76,7 @@ struct KernelTable {
         size_t num_trees,
         const CompactNode* all_nodes,
         const double* all_leaves,
+        const uint32_t* all_cat_bitsets,
         const double* tile_col_major,
         size_t n_rows,
         double* tile_acc

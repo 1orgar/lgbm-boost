@@ -71,6 +71,8 @@ struct RawTree {
     std::vector<int32_t> left_child;
     std::vector<int32_t> right_child;
     std::vector<double> leaf_value;
+    std::vector<int32_t> cat_boundaries;
+    std::vector<uint32_t> cat_threshold;
 };
 
 struct RawModel {
@@ -100,23 +102,30 @@ struct RawModel {
 
 // Compact 32-byte branchless node (2 nodes per 64-byte cache line, power-of-2 shift << 5)
 struct alignas(32) CompactNode {
-    double threshold;           // Exact float64 threshold from LightGBM
-    uint32_t feature_and_flags; // bits [0..23]: feature_idx, bit 24: nan_goes_left,
-                                // bit 25: has_zero_missing, bit 26: zero_goes_left
-    int32_t left_child;         // >= 0: node index in tree, < 0: ~leaf_idx
-    int32_t right_child;        // >= 0: node index in tree, < 0: ~leaf_idx
-    int32_t pad[3] = {0, 0, 0};
+    double threshold = 0.0;         // Exact float64 threshold from LightGBM (0.0 for categorical)
+    uint32_t feature_and_flags = 0; // bits [0..23]: feature_idx, bit 24: nan_goes_left,
+                                    // bit 25: has_zero_missing, bit 26: zero_goes_left,
+                                    // bit 27: is_categorical
+    int32_t left_child = 0;         // >= 0: node index in tree, < 0: ~leaf_idx
+    int32_t right_child = 0;        // >= 0: node index in tree, < 0: ~leaf_idx
+    uint32_t cat_offset = 0;        // offset into CompiledModel::compact_cat_bitsets (when cat_word_count > 1)
+    uint32_t cat_word_count = 0;    // number of 32-bit words in category bitset (>= 1 for categorical)
+    uint32_t cat_inline_mask = 0;   // word 0 of category bitset (inlined for 0..31 fast lookup)
 
     inline uint32_t feature_idx() const noexcept { return feature_and_flags & 0x00FFFFFFu; }
     inline bool nan_goes_left() const noexcept { return (feature_and_flags & (1u << 24)) != 0; }
     inline bool has_zero_missing() const noexcept { return (feature_and_flags & (1u << 25)) != 0; }
     inline bool zero_goes_left() const noexcept { return (feature_and_flags & (1u << 26)) != 0; }
+    inline bool is_categorical() const noexcept { return (feature_and_flags & (1u << 27)) != 0; }
 };
 static_assert(sizeof(CompactNode) == 32, "CompactNode must be exactly 32 bytes");
 static_assert(offsetof(CompactNode, threshold) == 0, "threshold offset must be 0");
 static_assert(offsetof(CompactNode, feature_and_flags) == 8, "feature_and_flags offset must be 8");
 static_assert(offsetof(CompactNode, left_child) == 12, "left_child offset must be 12");
 static_assert(offsetof(CompactNode, right_child) == 16, "right_child offset must be 16");
+static_assert(offsetof(CompactNode, cat_offset) == 20, "cat_offset offset must be 20");
+static_assert(offsetof(CompactNode, cat_word_count) == 24, "cat_word_count offset must be 24");
+static_assert(offsetof(CompactNode, cat_inline_mask) == 28, "cat_inline_mask offset must be 28");
 
 struct CompactTreeMeta {
     uint32_t node_offset = 0;
@@ -125,6 +134,7 @@ struct CompactTreeMeta {
     uint16_t class_id = 0;
     uint32_t global_tree_idx = 0;
     bool has_zero_missing = false;
+    bool has_categorical = false;
 };
 
 // ============================================================================
@@ -155,6 +165,13 @@ struct QS32FeatureSpan {
     bool has_zero_missing = false;
 };
 
+struct QS32CatFeatureSpan {
+    uint32_t feature_idx = 0;
+    uint32_t max_words = 1;
+    uint32_t split_begin = 0;
+    uint32_t split_end = 0;
+};
+
 struct QS32Block {
     uint32_t num_trees = 0;
     uint32_t leaf_stride = 32;
@@ -162,13 +179,22 @@ struct QS32Block {
 
     std::vector<QS32FeatureSpan> features;
 
-    // SoA sorted ascending by exact double threshold within each feature span
+    // Numerical SoA sorted ascending by exact double threshold within each feature span
     std::vector<double> thresholds;
     std::vector<uint16_t> tree_ids;
     std::vector<uint32_t> masks;
 
     std::vector<QS32SpecialEntry> nan_entries;
     std::vector<QS32SpecialEntry> zero_entries;
+
+    // Categorical SoA per categorical feature span
+    std::vector<QS32CatFeatureSpan> cat_features;
+    std::vector<uint16_t> cat_tree_ids;
+    std::vector<uint32_t> cat_masks;
+    std::vector<uint32_t> cat_word0;
+    std::vector<uint32_t> cat_offsets;
+    std::vector<uint32_t> cat_word_counts;
+    std::vector<uint32_t> cat_bitsets;
 
     std::vector<uint16_t> tree_class_id;
     std::vector<uint32_t> global_tree_ids;
@@ -188,6 +214,13 @@ struct QS64FeatureSpan {
     bool has_zero_missing = false;
 };
 
+struct QS64CatFeatureSpan {
+    uint32_t feature_idx = 0;
+    uint32_t max_words = 1;
+    uint32_t split_begin = 0;
+    uint32_t split_end = 0;
+};
+
 struct QS64Block {
     uint32_t num_trees = 0;
     uint32_t leaf_stride = 64;
@@ -203,6 +236,16 @@ struct QS64Block {
 
     std::vector<QS64SpecialEntry> nan_entries;
     std::vector<QS64SpecialEntry> zero_entries;
+
+    // Categorical SoA per categorical feature span
+    std::vector<QS64CatFeatureSpan> cat_features;
+    std::vector<uint16_t> cat_tree_ids;
+    std::vector<uint32_t> cat_masks_lo;
+    std::vector<uint32_t> cat_masks_hi;
+    std::vector<uint32_t> cat_word0;
+    std::vector<uint32_t> cat_offsets;
+    std::vector<uint32_t> cat_word_counts;
+    std::vector<uint32_t> cat_bitsets;
 
     std::vector<uint16_t> tree_class_id;
     std::vector<uint32_t> global_tree_ids;
@@ -226,6 +269,7 @@ struct CompiledModel {
     ObjectiveType objective = ObjectiveType::Regression;
     double sigmoid_alpha = 1.0;
     bool average_output = false;
+    bool has_categorical = false;
     bool supported = true;
     std::string unsupported_reason;
 
@@ -239,6 +283,7 @@ struct CompiledModel {
 
     std::vector<CompactNode> compact_nodes;
     std::vector<double> compact_leaves;
+    std::vector<uint32_t> compact_cat_bitsets;
     std::vector<CompactTreeMeta> deep_compact_trees;
     std::vector<CompactTreeMeta> all_compact_trees;
 

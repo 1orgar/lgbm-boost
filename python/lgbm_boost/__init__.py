@@ -4,13 +4,15 @@ import atexit
 from contextlib import ExitStack
 import ctypes
 from importlib.resources import as_file, files
+import json
+import os
 from pathlib import Path
 import sys
 from typing import Any
 
 import numpy as np
 
-__version__ = "0.2.0"
+__version__ = "0.3.0"
 
 __all__ = [
     "FastBooster",
@@ -196,6 +198,47 @@ _COLUMN_DTYPE_CODES: dict[np.dtype[Any], int] = {
     np.dtype(np.uint32): 8,
 }
 
+_PANDAS_CAT_KEY = "pandas_categorical:"
+
+
+def _load_pandas_categorical(
+    *,
+    model_str: str | None = None,
+    file_path: str | Path | None = None,
+) -> list[list[Any]] | None:
+    """Extract LightGBM's trailing ``pandas_categorical:[...]`` metadata if present."""
+    last_line = ""
+    if model_str is not None:
+        s = model_str.rstrip()
+        if not s:
+            return None
+        nl = s.rfind("\n")
+        last_line = s[nl + 1 :].strip() if nl >= 0 else s.strip()
+    elif file_path is not None:
+        p = Path(file_path)
+        size = p.stat().st_size
+        if size == 0:
+            return None
+        offset = -len(_PANDAS_CAT_KEY)
+        max_offset = -size
+        with p.open("rb") as f:
+            while True:
+                offset = max(offset, max_offset)
+                f.seek(offset, os.SEEK_END)
+                lines = f.readlines()
+                if len(lines) >= 2 or offset == max_offset:
+                    break
+                offset *= 2
+        if lines:
+            cand = lines[-1].decode("utf-8", errors="replace").strip()
+            if not cand.startswith(_PANDAS_CAT_KEY) and len(lines) >= 2:
+                cand = lines[-2].decode("utf-8", errors="replace").strip()
+            last_line = cand
+
+    if last_line.startswith(_PANDAS_CAT_KEY):
+        return json.loads(last_line[len(_PANDAS_CAT_KEY) :])
+    return None
+
 
 def _check_status(code: int) -> None:
     if code == 0:
@@ -235,6 +278,12 @@ def is_isa_available(isa: str) -> bool:
     avail = ctypes.c_int(0)
     _check_status(_LIB.lgbm_boost_is_isa_available(isa_id, ctypes.byref(avail)))
     return bool(avail.value)
+
+
+def _os_fsencode(path: str) -> bytes:
+    if sys.platform == "win32":
+        return path.encode("utf-8")
+    return os.fsencode(path)
 
 
 # ============================================================================
@@ -323,7 +372,7 @@ class FastEnsembleScorer:
         qs32_block_trees: int = 64,
         qs64_block_trees: int = 64,
     ) -> FastEnsembleScorer:
-        encoded = os_fsencode(filepath)
+        encoded = _os_fsencode(filepath)
         handle = ctypes.c_void_p()
         _check_status(
             _LIB.lgbm_boost_create_from_file(
@@ -473,14 +522,6 @@ class FastEnsembleScorer:
         )
 
 
-def os_fsencode(path: str) -> bytes:
-    if sys.platform == "win32":
-        return path.encode("utf-8")
-    import os
-
-    return os.fsencode(path)
-
-
 # ============================================================================
 # High-level user-facing FastBooster API
 # ============================================================================
@@ -490,8 +531,10 @@ class FastBooster:
     """High-throughput exact float64 SIMD batch scorer compatible with LightGBM Booster models.
 
     Supports loading directly from a ``lightgbm.Booster`` (or sklearn wrapper
-    ``LGBMRegressor`` / ``LGBMClassifier`` / ``LGBMRanker``), a model file path,
-    or a LightGBM model string.
+    ``LGBMRegressor`` / ``LGBMClassifier`` / ``LGBMRanker``), an MLflow URI or model
+    directory (via ``FastBooster.from_mlflow``), a model file path, or a LightGBM
+    model string. Fully supports numerical and categorical splits (including
+    ``pandas_categorical`` DataFrame category alignment).
     """
 
     def __init__(
@@ -500,7 +543,14 @@ class FastBooster:
         *,
         qs32_block_trees: int = 64,
         qs64_block_trees: int = 64,
+        pandas_categorical: list[list[Any]] | None = None,
     ) -> None:
+        self.pandas_categorical: list[list[Any]] | None = pandas_categorical
+        self._pandas_cat_indices: list[Any] | None = None
+        self._pandas_identity_luts: dict[tuple[int, int], np.ndarray] = {}
+        self._model_source_path: Path | None = None
+        self._model_str_cache: str | None = None
+
         if isinstance(model, FastEnsembleScorer):
             self._scorer = model
             return
@@ -512,6 +562,13 @@ class FastBooster:
         # Support lightgbm.Booster directly
         if hasattr(model, "model_to_string"):
             model_str = model.model_to_string()
+            self._model_str_cache = model_str
+            if self.pandas_categorical is None:
+                pcat = getattr(model, "pandas_categorical", None)
+                if pcat is not None:
+                    self.pandas_categorical = pcat
+                else:
+                    self.pandas_categorical = _load_pandas_categorical(model_str=model_str)
             self._scorer = FastEnsembleScorer.from_model_string(
                 model_str,
                 qs32_block_trees=qs32_block_trees,
@@ -520,6 +577,9 @@ class FastBooster:
             return
 
         if isinstance(model, Path):
+            self._model_source_path = model
+            if self.pandas_categorical is None:
+                self.pandas_categorical = _load_pandas_categorical(file_path=model)
             self._scorer = FastEnsembleScorer.from_model_file(
                 str(model),
                 qs32_block_trees=qs32_block_trees,
@@ -529,12 +589,18 @@ class FastBooster:
 
         if isinstance(model, str):
             if "\nTree=" in model or model.startswith("tree\n") or model.startswith("tree\r\n"):
+                self._model_str_cache = model
+                if self.pandas_categorical is None:
+                    self.pandas_categorical = _load_pandas_categorical(model_str=model)
                 self._scorer = FastEnsembleScorer.from_model_string(
                     model,
                     qs32_block_trees=qs32_block_trees,
                     qs64_block_trees=qs64_block_trees,
                 )
             else:
+                self._model_source_path = Path(model)
+                if self.pandas_categorical is None:
+                    self.pandas_categorical = _load_pandas_categorical(file_path=model)
                 self._scorer = FastEnsembleScorer.from_model_file(
                     model,
                     qs32_block_trees=qs32_block_trees,
@@ -556,11 +622,9 @@ class FastBooster:
         qs64_block_trees: int = 64,
     ) -> FastBooster:
         return cls(
-            FastEnsembleScorer.from_model_file(
-                str(filepath),
-                qs32_block_trees=qs32_block_trees,
-                qs64_block_trees=qs64_block_trees,
-            )
+            Path(filepath),
+            qs32_block_trees=qs32_block_trees,
+            qs64_block_trees=qs64_block_trees,
         )
 
     @classmethod
@@ -571,12 +635,69 @@ class FastBooster:
         qs32_block_trees: int = 64,
         qs64_block_trees: int = 64,
     ) -> FastBooster:
-        return cls(
+        inst = cls(
             FastEnsembleScorer.from_model_string(
                 model_str,
                 qs32_block_trees=qs32_block_trees,
                 qs64_block_trees=qs64_block_trees,
-            )
+            ),
+            pandas_categorical=_load_pandas_categorical(model_str=model_str),
+        )
+        inst._model_str_cache = model_str
+        return inst
+
+    @classmethod
+    def from_mlflow(
+        cls,
+        model_uri_or_path: str | Path,
+        *,
+        dst_path: str | Path | None = None,
+        qs32_block_trees: int = 64,
+        qs64_block_trees: int = 64,
+    ) -> FastBooster:
+        """Load a ``FastBooster`` directly from an MLflow model URI or local artifact folder."""
+        from .spark import extract_model_string_from_mlflow
+
+        model_str = extract_model_string_from_mlflow(model_uri_or_path, dst_path=dst_path)
+        return cls.from_string(
+            model_str,
+            qs32_block_trees=qs32_block_trees,
+            qs64_block_trees=qs64_block_trees,
+        )
+
+    def model_to_string(self) -> str:
+        """Return the underlying LightGBM model text representation."""
+        if self._model_str_cache is not None:
+            return self._model_str_cache
+        if self._model_source_path is not None:
+            self._model_str_cache = self._model_source_path.read_text(encoding="utf-8")
+            return self._model_str_cache
+        raise RuntimeError(
+            "Model string is unavailable when FastBooster was constructed directly "
+            "from a low-level FastEnsembleScorer handle."
+        )
+
+    def to_spark_udf(
+        self,
+        spark: Any,
+        *,
+        result_type: str = "double",
+        num_threads: int = 1,
+        raw_score: bool = False,
+        start_iteration: int = 0,
+        num_iteration: int = -1,
+    ) -> Any:
+        """Create a broadcast-backed PySpark ``pandas_udf`` compatible with ``F.struct(*cols)``."""
+        from .spark import spark_udf
+
+        return spark_udf(
+            spark,
+            self,
+            result_type=result_type,
+            num_threads=num_threads,
+            raw_score=raw_score,
+            start_iteration=start_iteration,
+            num_iteration=num_iteration,
         )
 
     @property
@@ -598,6 +719,45 @@ class FastBooster:
     @property
     def feature_names(self) -> list[str]:
         return self._scorer.feature_names
+
+    def _encode_pandas_categorical_column(
+        self,
+        cat_ord_idx: int,
+        series: Any,
+    ) -> np.ndarray:
+        cat_acc = series.cat
+        codes = np.asarray(cat_acc.codes)
+        cur_cats = cat_acc.categories
+        n_cats = len(cur_cats)
+
+        if self.pandas_categorical is not None:
+            if self._pandas_cat_indices is None:
+                import pandas as pd
+
+                self._pandas_cat_indices = [pd.Index(c) for c in self.pandas_categorical]
+
+            train_idx = self._pandas_cat_indices[cat_ord_idx]
+            if cur_cats.equals(train_idx):
+                key = (cat_ord_idx, n_cats)
+                lut = self._pandas_identity_luts.get(key)
+                if lut is None:
+                    lut = np.empty(n_cats + 1, dtype=np.float64)
+                    lut[0] = np.nan
+                    lut[1:] = np.arange(n_cats, dtype=np.float64)
+                    self._pandas_identity_luts[key] = lut
+                return lut[codes + 1]
+
+            indexer = train_idx.get_indexer(cur_cats)
+            lut = np.empty(n_cats + 1, dtype=np.float64)
+            lut[0] = np.nan
+            lut[1:] = np.where(indexer >= 0, indexer.astype(np.float64), np.nan)
+            return lut[codes + 1]
+
+        # Fallback when model has no pandas_categorical footer: use raw category codes (-1 -> NaN)
+        lut = np.empty(n_cats + 1, dtype=np.float64)
+        lut[0] = np.nan
+        lut[1:] = np.arange(n_cats, dtype=np.float64)
+        return lut[codes + 1]
 
     def _allocate_or_validate_out(
         self,
@@ -644,8 +804,8 @@ class FastBooster:
         Returns a ``float64`` NumPy array by default (matching ``lightgbm.Booster.predict``),
         or ``float32`` when ``dtype=np.float32`` is requested.
         Accepts ``numpy.ndarray`` (row-major, Fortran-major, or strided views)
-        and ``pandas.DataFrame`` (zero-copy per-column extraction without full
-        matrix allocation).
+        and ``pandas.DataFrame`` (zero-copy per-column extraction with full
+        ``pandas_categorical`` category alignment).
         """
         # 1. Fast path for numpy.ndarray
         if isinstance(data, np.ndarray):
@@ -724,9 +884,24 @@ class FastBooster:
             if n_rows == 0:
                 return out_arr
 
+            dtypes = list(data.dtypes)
+            cat_positions = [j for j, dt in enumerate(dtypes) if getattr(dt, "name", "") == "category"]
+            if self.pandas_categorical is not None and len(cat_positions) != len(self.pandas_categorical):
+                raise ValueError(
+                    "train and valid dataset categorical_feature do not match: "
+                    f"expected {len(self.pandas_categorical)} pandas category columns, got {len(cat_positions)}"
+                )
+
             cols = []
+            cat_ord_idx = 0
             for j in range(n_cols):
                 series = data.iloc[:, j]
+                if getattr(dtypes[j], "name", "") == "category":
+                    col_arr = self._encode_pandas_categorical_column(cat_ord_idx, series)
+                    cat_ord_idx += 1
+                    cols.append(col_arr)
+                    continue
+
                 col_arr = series.to_numpy(copy=False)
                 if (
                     not isinstance(col_arr, np.ndarray)

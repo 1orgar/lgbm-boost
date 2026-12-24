@@ -568,6 +568,7 @@ void FastEnsembleScorer::ExecuteBatch(
                 compact_slice_len,
                 model_.compact_nodes.data(),
                 model_.compact_leaves.data(),
+                model_.compact_cat_bitsets.data(),
                 col_buf,
                 padded_rows,
                 acc_buf

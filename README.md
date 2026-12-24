@@ -22,7 +22,8 @@ Stock `LightGBM` evaluates trees row-by-row via pointer-chasing across multiple 
 - **16-Row Vectorized QuickScorer (`V-QuickScorer`, `QS32` & `QS64` for `num_leaves <= 64`)**: Replaces pointer-chasing tree traversal with L1d-resident bitmask intersections (`64` trees per block), branchless monobound threshold range narrowing on exact `double` thresholds, hardware `AVX512CD` `vplzcntd`/`vplzcntq` + `k`-mask predicated `vpandd {%k1}` on `AVX-512`, and single-instruction swizzled mask packing + IEEE-754 exponent `tzcnt` on `AVX2`.
 - **SIMD Branchless Compact Traversal (`CompactTree` for deep trees `> 64` leaves)**: Packs internal nodes into aligned 32-byte BFS-ordered records with exact `double` thresholds, unrolled root evaluation, 4/8-row `vgatherdpd` SIMD gathers, and zero-cost `NaN` routing via ordered/unordered `VCMPPD` predicates (`MaxDiff = 0.00` bit-identical to LightGBM).
 - **Exact `float64` Numerics (`~1e-15` Parity)**: Evaluates split thresholds, leaf accumulations, and `Sigmoid` / `Softmax` / `Exp` link functions in `double` (`dtype=np.float64` by default, with optional `dtype=np.float32` output when compact buffers are desired).
-- **Static `NaN` & `Zero` Missing-Value Resolution**: Precomputes LightGBM's exact `NumericalDecision` bitmask semantics (`MissingType::None`, `MissingType::Zero`, `MissingType::NaN`, and `default_left`) at load time, keeping the inner SIMD loop free of missing-type branches.
+- **Native SIMD Categorical Splits (`num_cat > 0` & `pandas.DataFrame` `category` Alignment)**: Compiles LightGBM categorical bitsets (`cat_boundaries` / `cat_threshold`) directly into `V-QuickScorer` (`QS32` & `QS64`) and 32-byte `CompactNode` inline/multi-word masks (`vptestnmd` + `vpsllvd` on `AVX-512`), plus vectorized 1D LUT alignment for `pandas.Categorical` columns (`pandas_categorical`).
+- **Static `NaN` & `Zero` Missing-Value Resolution**: Precomputes LightGBM's exact `NumericalDecision` and `CategoricalDecision` semantics (`MissingType::None`, `MissingType::Zero`, `MissingType::NaN`, and `default_left`) at load time, keeping the inner SIMD loop free of missing-type branches.
 - **2D Cache Tiling (`RowTile=128 × TreeBlock=64`) & Zero-Copy `pandas.DataFrame` Streaming**: Streams input columns (`float64`, `float32`, `int8`–`int64`, `uint8`–`uint32`, `bool`) directly into 64-byte-aligned thread-local L2 buffers without allocating a temporary `N × F` matrix.
 - **Single Universal `py3-none` Wheel per Architecture (`ctypes` Pure C ABI)**: Uses a pure `extern "C"` shared library (`liblgbm_boost_c`) with zero `Python.h` ABI coupling — **one `.whl` per OS/CPU architecture** works across Python `3.9`–`3.15+`, PyPy, and free-threaded Python, with runtime `CPUID` + `XGETBV` dispatch (`avx512` → `avx2` → `scalar`) and a built-in lock-free C++17 worker pool (no `libomp` required).
 
@@ -63,16 +64,16 @@ Measured on a `1,000`-tree, `100`-feature binary classification ensemble (`5% Na
 ### From PyPI (Single Universal Precompiled Binary Wheel per OS/Arch — No Compiler Needed)
 
 Precompiled Python-version-independent (`py3-none`) C++ SIMD wheels (`AVX-512` + `AVX2` + `Scalar` with runtime CPUID dispatch) are published to **PyPI** and attached directly to **[GitHub Releases](https://github.com/1orgar/lgbm-boost/releases)** — **just 1 `.whl` file per OS/CPU architecture** covering all Python `3.9+` versions:
-- **Linux `x86_64`**: `lgbm_boost-0.2.0-py3-none-manylinux_2_17_x86_64.manylinux2014_x86_64.whl` (compatible out-of-the-box with **Oracle Linux 8 (`ol8`)**, **Oracle Linux 9 (`ol9`)**, RHEL/Alma/Rocky 8 & 9, Debian, and Ubuntu across Python `3.9`–`3.15+`, even with older system `pip`)
-- **Linux `aarch64`**: `lgbm_boost-0.2.0-py3-none-manylinux_2_28_aarch64.whl`
-- **macOS (`arm64` & `x86_64`)**: `lgbm_boost-0.2.0-py3-none-macosx_11_0_arm64.whl` / `x86_64.whl`
-- **Windows (`AMD64`)**: `lgbm_boost-0.2.0-py3-none-win_amd64.whl`
+- **Linux `x86_64`**: `lgbm_boost-0.3.0-py3-none-manylinux_2_17_x86_64.manylinux2014_x86_64.whl` (compatible out-of-the-box with **Oracle Linux 8 (`ol8`)**, **Oracle Linux 9 (`ol9`)**, RHEL/Alma/Rocky 8 & 9, Debian, and Ubuntu across Python `3.9`–`3.15+`, even with older system `pip`)
+- **Linux `aarch64`**: `lgbm_boost-0.3.0-py3-none-manylinux_2_28_aarch64.whl`
+- **macOS (`arm64` & `x86_64`)**: `lgbm_boost-0.3.0-py3-none-macosx_11_0_arm64.whl` / `x86_64.whl`
+- **Windows (`AMD64`)**: `lgbm_boost-0.3.0-py3-none-win_amd64.whl`
 
 ```bash
 pip install lgbm-boost
 
 # Or install the single universal x86_64 .whl on air-gapped OL8 / OL9 servers (works on any Python 3.9+):
-pip install --only-binary=:all: ./lgbm_boost-0.2.0-py3-none-manylinux_2_17_x86_64.manylinux2014_x86_64.whl
+pip install --only-binary=:all: ./lgbm_boost-0.3.0-py3-none-manylinux_2_17_x86_64.manylinux2014_x86_64.whl
 ```
 
 ### From GitHub / Source
@@ -112,10 +113,23 @@ scores = fast_model.predict(
 
 ### Supported Model Features
 - **Objectives**: `regression`, `regression_l1`, `huber`, `fair`, `quantile`, `lambdarank`, `binary` (including custom `sigmoid`), `cross_entropy`, `multiclass`, `multiclassova`, `poisson`, `gamma`, `tweedie`, and Random Forest (`boosting="rf"` / `average_output`).
-- **Missing Values**: Full parity with LightGBM `use_missing=True/False`, `zero_as_missing=True/False`, `NaN`, `±0.0`, and `±Inf`.
+- **Categorical & Numerical Splits**: Full native SIMD support for `categorical_feature` bitsets (single-word `<= 32` and arbitrary multi-word cardinalities) as well as `pandas.DataFrame` `category` columns (`pandas_categorical`).
+- **Missing Values**: Full parity with LightGBM `use_missing=True/False`, `zero_as_missing=True/False`, `NaN`, `±0.0`, negative / unseen category codes, and `±Inf`.
 - **Tree Sizes**: Arbitrary leaf counts up to `32,768` leaves per tree (including `1`-leaf constant trees and mixed-depth ensembles).
 
-*(Note: Categorical bitset splits and `linear_tree=True` are not supported in the standalone engine; when integrated into a LightGBM fork via `fork_integration/`, unsupported models transparently fall back to LightGBM's stock predictor.)*
+*(Note: Piecewise linear leaf models with `linear_tree=True` are not supported in the standalone engine; when integrated into a LightGBM fork via `fork_integration/`, unsupported models transparently fall back to LightGBM's stock predictor.)*
+
+### MLflow & PySpark Integration
+
+`lgbm_boost.spark` provides a drop-in replacement for `mlflow.pyfunc.spark_udf` that broadcasts a `zlib`-compressed model string once, caches the compiled `FastBooster` per Spark Python worker across partitions, and avoids OpenMP thread oversubscription on YARN/Kubernetes executors (`num_threads=1` per task):
+
+```python
+import pyspark.sql.functions as F
+from lgbm_boost.spark import spark_udf
+
+predict_udf = spark_udf(spark, "models:/my_lgbm_model/3", result_type="double", num_threads=1)
+df_scored = df.withColumn("score", predict_udf(F.struct(*map(F.col, feature_names))))
+```
 
 ---
 

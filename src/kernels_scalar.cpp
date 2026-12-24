@@ -53,6 +53,26 @@ inline uint32_t CountStrictlyLessF64(const double* sorted, uint32_t len, double 
     return static_cast<uint32_t>(base - sorted) + static_cast<uint32_t>(base[0] < val);
 }
 
+inline bool EvalCatDecisionScalar(
+    double x,
+    uint32_t wcnt,
+    uint32_t inline_word0,
+    uint32_t offset,
+    const uint32_t* all_cat_bitsets
+) noexcept {
+    const double max_pos_d = static_cast<double>(wcnt * 32u);
+    if (!(x > -1.0 && x < max_pos_d)) {
+        return false;
+    }
+    const uint32_t c = static_cast<uint32_t>(static_cast<int32_t>(x));
+    const uint32_t bit = 1u << (c & 31u);
+    if (wcnt == 1u) {
+        return (inline_word0 & bit) != 0u;
+    }
+    const uint32_t word = all_cat_bitsets[offset + (c >> 5)];
+    return (word & bit) != 0u;
+}
+
 template <typename SrcT>
 inline void CopyCastColumnSliceF64(
     const void* raw_ptr,
@@ -345,6 +365,67 @@ void EvalQS32Block_Scalar(
             }
         }
 
+        if (!blk.cat_features.empty()) {
+            const uint16_t* cat_tids = blk.cat_tree_ids.data();
+            const uint32_t* cat_masks = blk.cat_masks.data();
+            const uint32_t* cat_w0 = blk.cat_word0.data();
+            const uint32_t* cat_offs = blk.cat_offsets.data();
+            const uint32_t* cat_wcnts = blk.cat_word_counts.data();
+            const uint32_t* cat_bits = blk.cat_bitsets.data();
+
+            for (const QS32CatFeatureSpan& cspan : blk.cat_features) {
+                const double* fx = tile_col_major + static_cast<size_t>(cspan.feature_idx) * kTileStride + r0;
+                const double max_cat_d = static_cast<double>(cspan.max_words * 32u);
+
+                alignas(64) uint32_t word_idx[W];
+                alignas(64) uint32_t bit_mask[W];
+                for (size_t l = 0; l < W; ++l) {
+                    const double val = fx[l];
+                    if (val > -1.0 && val < max_cat_d) {
+                        const uint32_t c = static_cast<uint32_t>(static_cast<int32_t>(val));
+                        word_idx[l] = c >> 5;
+                        bit_mask[l] = 1u << (c & 31u);
+                    } else {
+                        word_idx[l] = 0xFFFFFFFFu;
+                        bit_mask[l] = 0u;
+                    }
+                }
+
+                if (cspan.max_words == 1u) {
+                    for (uint32_t idx = cspan.split_begin; idx < cspan.split_end; ++idx) {
+                        const uint32_t w0 = cat_w0[idx];
+                        const uint32_t m = cat_masks[idx];
+                        uint32_t* vt_arr = v[cat_tids[idx]];
+                        for (size_t l = 0; l < W; ++l) {
+                            const uint32_t keep = ((bit_mask[l] & w0) != 0u) ? 0xFFFFFFFFu : m;
+                            vt_arr[l] &= keep;
+                        }
+                    }
+                } else {
+                    for (uint32_t idx = cspan.split_begin; idx < cspan.split_end; ++idx) {
+                        const uint32_t wcnt = cat_wcnts[idx];
+                        const uint32_t m = cat_masks[idx];
+                        uint32_t* vt_arr = v[cat_tids[idx]];
+                        if (wcnt == 1u) {
+                            const uint32_t w0 = cat_w0[idx];
+                            for (size_t l = 0; l < W; ++l) {
+                                const bool left = (word_idx[l] == 0u) && ((bit_mask[l] & w0) != 0u);
+                                vt_arr[l] &= left ? 0xFFFFFFFFu : m;
+                            }
+                        } else {
+                            const uint32_t* bset = cat_bits + cat_offs[idx];
+                            for (size_t l = 0; l < W; ++l) {
+                                const uint32_t wi = word_idx[l];
+                                const uint32_t w = (wi < wcnt) ? bset[wi] : 0u;
+                                const uint32_t keep = ((bit_mask[l] & w) != 0u) ? 0xFFFFFFFFu : m;
+                                vt_arr[l] &= keep;
+                            }
+                        }
+                    }
+                }
+            }
+        }
+
         if (blk.single_class_id >= 0) {
             alignas(64) double acc_local[W] = {0};
             for (uint32_t t = 0; t < n_trees; ++t) {
@@ -474,6 +555,68 @@ void EvalQS64Block_Scalar(
             }
         }
 
+        if (!blk.cat_features.empty()) {
+            const uint16_t* cat_tids = blk.cat_tree_ids.data();
+            const uint32_t* cat_mlo = blk.cat_masks_lo.data();
+            const uint32_t* cat_mhi = blk.cat_masks_hi.data();
+            const uint32_t* cat_w0 = blk.cat_word0.data();
+            const uint32_t* cat_offs = blk.cat_offsets.data();
+            const uint32_t* cat_wcnts = blk.cat_word_counts.data();
+            const uint32_t* cat_bits = blk.cat_bitsets.data();
+
+            for (const QS64CatFeatureSpan& cspan : blk.cat_features) {
+                const double* fx = tile_col_major + static_cast<size_t>(cspan.feature_idx) * kTileStride + r0;
+                const double max_cat_d = static_cast<double>(cspan.max_words * 32u);
+
+                alignas(32) uint32_t word_idx[W];
+                alignas(32) uint32_t bit_mask[W];
+                for (size_t l = 0; l < W; ++l) {
+                    const double val = fx[l];
+                    if (val > -1.0 && val < max_cat_d) {
+                        const uint32_t c = static_cast<uint32_t>(static_cast<int32_t>(val));
+                        word_idx[l] = c >> 5;
+                        bit_mask[l] = 1u << (c & 31u);
+                    } else {
+                        word_idx[l] = 0xFFFFFFFFu;
+                        bit_mask[l] = 0u;
+                    }
+                }
+
+                if (cspan.max_words == 1u) {
+                    for (uint32_t idx = cspan.split_begin; idx < cspan.split_end; ++idx) {
+                        const uint32_t w0 = cat_w0[idx];
+                        const uint64_t m64 = (static_cast<uint64_t>(cat_mhi[idx]) << 32) | cat_mlo[idx];
+                        uint64_t* vt_arr = v[cat_tids[idx]];
+                        for (size_t l = 0; l < W; ++l) {
+                            const uint64_t keep = ((bit_mask[l] & w0) != 0u) ? ~0ULL : m64;
+                            vt_arr[l] &= keep;
+                        }
+                    }
+                } else {
+                    for (uint32_t idx = cspan.split_begin; idx < cspan.split_end; ++idx) {
+                        const uint32_t wcnt = cat_wcnts[idx];
+                        const uint64_t m64 = (static_cast<uint64_t>(cat_mhi[idx]) << 32) | cat_mlo[idx];
+                        uint64_t* vt_arr = v[cat_tids[idx]];
+                        if (wcnt == 1u) {
+                            const uint32_t w0 = cat_w0[idx];
+                            for (size_t l = 0; l < W; ++l) {
+                                const bool left = (word_idx[l] == 0u) && ((bit_mask[l] & w0) != 0u);
+                                vt_arr[l] &= left ? ~0ULL : m64;
+                            }
+                        } else {
+                            const uint32_t* bset = cat_bits + cat_offs[idx];
+                            for (size_t l = 0; l < W; ++l) {
+                                const uint32_t wi = word_idx[l];
+                                const uint32_t w = (wi < wcnt) ? bset[wi] : 0u;
+                                const uint64_t keep = ((bit_mask[l] & w) != 0u) ? ~0ULL : m64;
+                                vt_arr[l] &= keep;
+                            }
+                        }
+                    }
+                }
+            }
+        }
+
         if (blk.single_class_id >= 0) {
             alignas(64) double acc_local[W] = {0};
             for (uint32_t t = 0; t < n_trees; ++t) {
@@ -503,6 +646,7 @@ void EvalCompactTrees_Scalar(
     size_t num_trees,
     const CompactNode* all_nodes,
     const double* all_leaves,
+    const uint32_t* all_cat_bitsets,
     const double* tile_col_major,
     size_t n_rows,
     double* tile_acc
@@ -513,13 +657,31 @@ void EvalCompactTrees_Scalar(
         const double* leaves = all_leaves + meta.leaf_offset;
         double* dst = tile_acc + static_cast<size_t>(meta.class_id) * kTileStride;
 
-        if (!meta.has_zero_missing) {
+        if (!meta.has_categorical && !meta.has_zero_missing) {
             for (size_t r = 0; r < n_rows; ++r) {
                 int32_t idx = 0;
                 while (idx >= 0) {
                     const CompactNode& n = nodes[idx];
                     const double x = tile_col_major[(static_cast<size_t>(n.feature_idx()) << 7) + r];
                     const bool go_left = std::isnan(x) ? n.nan_goes_left() : (x <= n.threshold);
+                    idx = go_left ? n.left_child : n.right_child;
+                }
+                dst[r] += leaves[~idx];
+            }
+        } else if (!meta.has_categorical) {
+            for (size_t r = 0; r < n_rows; ++r) {
+                int32_t idx = 0;
+                while (idx >= 0) {
+                    const CompactNode& n = nodes[idx];
+                    const double x = tile_col_major[(static_cast<size_t>(n.feature_idx()) << 7) + r];
+                    bool go_left;
+                    if (std::isnan(x)) {
+                        go_left = n.nan_goes_left();
+                    } else if (n.has_zero_missing() && IsZeroF64(x)) {
+                        go_left = n.zero_goes_left();
+                    } else {
+                        go_left = (x <= n.threshold);
+                    }
                     idx = go_left ? n.left_child : n.right_child;
                 }
                 dst[r] += leaves[~idx];
@@ -531,7 +693,11 @@ void EvalCompactTrees_Scalar(
                     const CompactNode& n = nodes[idx];
                     const double x = tile_col_major[(static_cast<size_t>(n.feature_idx()) << 7) + r];
                     bool go_left;
-                    if (std::isnan(x)) {
+                    if (n.is_categorical()) {
+                        go_left = EvalCatDecisionScalar(
+                            x, n.cat_word_count, n.cat_inline_mask, n.cat_offset, all_cat_bitsets
+                        );
+                    } else if (std::isnan(x)) {
                         go_left = n.nan_goes_left();
                     } else if (n.has_zero_missing() && IsZeroF64(x)) {
                         go_left = n.zero_goes_left();

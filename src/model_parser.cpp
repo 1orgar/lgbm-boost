@@ -204,6 +204,11 @@ RawModel ParseModelFromString(std::string_view content) {
             } else if (key == "leaf_value") {
                 size_t hint = cur_tree->num_leaves > 0 ? static_cast<size_t>(cur_tree->num_leaves) : 0;
                 ParseDoubleArray(val, cur_tree->leaf_value, hint);
+            } else if (key == "cat_boundaries") {
+                size_t hint = cur_tree->num_cat > 0 ? static_cast<size_t>(cur_tree->num_cat + 1) : 0;
+                ParseIntArray(val, cur_tree->cat_boundaries, hint);
+            } else if (key == "cat_threshold") {
+                ParseIntArray(val, cur_tree->cat_threshold);
             }
         }
     }
