@@ -1,21 +1,28 @@
 from __future__ import annotations
 
 import atexit
+from collections import OrderedDict
+from collections.abc import Mapping, Sequence
 from contextlib import ExitStack
 import ctypes
+import hashlib
 from importlib.resources import as_file, files
 import json
 import os
 from pathlib import Path
 import sys
+import threading
 from typing import Any
+import weakref
+import zlib
 
 import numpy as np
 
-__version__ = "0.3.0"
+__version__ = "0.3.1"
 
 __all__ = [
     "FastBooster",
+    "FastEnsemble",
     "FastEnsembleScorer",
     "detect_best_isa",
     "is_isa_available",
@@ -287,19 +294,103 @@ def _os_fsencode(path: str) -> bytes:
 
 
 # ============================================================================
-# Low-level ctypes wrapper around C++ FastEnsembleScorer
+# Reference-counted C++ handle & process-wide worker compilation caches
+# ============================================================================
+
+
+class _SharedHandle:
+    """Reference-counted owner of a C++ ``LGBMBoostHandle`` pointer.
+
+    Allows multiple unpickled ``FastEnsembleScorer`` / ``FastBooster`` objects
+    inside a reused PySpark Python worker to share one compiled C++ model safely
+    without double-free or use-after-free.
+    """
+
+    __slots__ = ("ptr",)
+    _lib_ref = _LIB
+    _free_fn = _LIB.lgbm_boost_free
+
+    def __init__(self, ptr: ctypes.c_void_p) -> None:
+        if not ptr or not ptr.value:
+            raise ValueError("Invalid null LGBMBoostHandle")
+        self.ptr = ptr
+
+    def __del__(self) -> None:
+        ptr = getattr(self, "ptr", None)
+        free_fn = getattr(self, "_free_fn", None)
+        if ptr and getattr(ptr, "value", None) and free_fn is not None:
+            free_fn(ptr)
+            self.ptr = ctypes.c_void_p(0)
+
+
+_PROCESS_CACHE_LOCK = threading.Lock()
+_PROCESS_SCORER_CACHE: OrderedDict[tuple[bytes, int, int], FastEnsembleScorer] = OrderedDict()
+_MAX_PROCESS_SCORER_CACHE = 32
+
+_BOOSTER_WRAP_LOCK = threading.Lock()
+_BOOSTER_WRAP_CACHE: weakref.WeakKeyDictionary[Any, tuple[int, int, int, FastEnsembleScorer, list[list[Any]] | None]] = (
+    weakref.WeakKeyDictionary()
+)
+
+
+# ============================================================================
+# Low-level ctypes wrapper around C++ FastEnsembleScorer (fully picklable!)
 # ============================================================================
 
 
 class FastEnsembleScorer:
-    """Low-level Python-ABI-independent wrapper around C++ FastEnsembleScorer."""
+    """Low-level Python-ABI-independent wrapper around C++ FastEnsembleScorer.
 
-    _free_fn = _LIB.lgbm_boost_free
+    Supports ``pickle``, ``cloudpickle``, ``dill``, ``copy.deepcopy``, and
+    ``SparkContext.broadcast`` out of the box via ``zlib``-compressed model state
+    and a process-wide LRU compilation cache on worker processes.
+    """
 
-    def __init__(self, handle: ctypes.c_void_p) -> None:
-        if not handle or not handle.value:
-            raise ValueError("Invalid null FastEnsembleScorer handle")
-        self._handle = handle
+    def __init__(
+        self,
+        handle: ctypes.c_void_p | _SharedHandle,
+        *,
+        qs32_block_trees: int = 64,
+        qs64_block_trees: int = 64,
+        source_model_str: str | None = None,
+        raw_model_bytes: bytes | None = None,
+        source_filepath: Path | None = None,
+        compressed_model: bytes | None = None,
+        digest: bytes | None = None,
+    ) -> None:
+        shared = handle if isinstance(handle, _SharedHandle) else _SharedHandle(handle)
+        self._init_from_shared_handle(
+            shared,
+            qs32_block_trees=qs32_block_trees,
+            qs64_block_trees=qs64_block_trees,
+            source_model_str=source_model_str,
+            raw_model_bytes=raw_model_bytes,
+            source_filepath=source_filepath,
+            compressed_model=compressed_model,
+            digest=digest,
+        )
+
+    def _init_from_shared_handle(
+        self,
+        shared: _SharedHandle,
+        *,
+        qs32_block_trees: int,
+        qs64_block_trees: int,
+        source_model_str: str | None = None,
+        raw_model_bytes: bytes | None = None,
+        source_filepath: Path | None = None,
+        compressed_model: bytes | None = None,
+        digest: bytes | None = None,
+    ) -> None:
+        self._shared_handle = shared
+        self._handle = shared.ptr
+        self._qs32_block_trees = int(qs32_block_trees)
+        self._qs64_block_trees = int(qs64_block_trees)
+        self._source_model_str = source_model_str
+        self._raw_model_bytes = raw_model_bytes
+        self._source_filepath = source_filepath
+        self._compressed_model = compressed_model
+        self._digest = digest
 
         nf = ctypes.c_int32()
         no = ctypes.c_int32()
@@ -338,12 +429,99 @@ class FastEnsembleScorer:
             names.append(raw_name.decode("utf-8", errors="replace") if raw_name else "")
         self.feature_names: list[str] = names
 
-    def __del__(self) -> None:
-        handle = getattr(self, "_handle", None)
-        free_fn = getattr(self, "_free_fn", None)
-        if handle and getattr(handle, "value", None) and free_fn is not None:
-            free_fn(handle)
-            self._handle = ctypes.c_void_p(0)
+    def _copy_from_cached(self, other: FastEnsembleScorer) -> None:
+        self._shared_handle = other._shared_handle
+        self._handle = other._handle
+        self._qs32_block_trees = other._qs32_block_trees
+        self._qs64_block_trees = other._qs64_block_trees
+        self._source_model_str = other._source_model_str
+        self._raw_model_bytes = other._raw_model_bytes
+        self._source_filepath = other._source_filepath
+        self._compressed_model = other._compressed_model
+        self._digest = other._digest
+        self.num_features = other.num_features
+        self.num_outputs = other.num_outputs
+        self.total_iterations = other.total_iterations
+        self.total_trees = other.total_trees
+        self.max_num_leaves = other.max_num_leaves
+        self.num_qs32_blocks = other.num_qs32_blocks
+        self.num_qs64_blocks = other.num_qs64_blocks
+        self.num_deep_trees = other.num_deep_trees
+        self.feature_names = list(other.feature_names)
+
+    def _get_raw_model_bytes(self) -> bytes:
+        if self._raw_model_bytes is not None:
+            return self._raw_model_bytes
+        if self._source_model_str is not None:
+            return self._source_model_str.encode("utf-8")
+        if self._compressed_model is not None:
+            return zlib.decompress(self._compressed_model)
+        if self._source_filepath is not None:
+            return self._source_filepath.read_bytes()
+        raise RuntimeError("Cannot serialize FastEnsembleScorer without model source bytes")
+
+    def get_model_string(self) -> str:
+        if self._source_model_str is not None:
+            return self._source_model_str
+        raw = self._get_raw_model_bytes()
+        self._source_model_str = raw.decode("utf-8")
+        return self._source_model_str
+
+    def __getstate__(self) -> tuple[int, bytes, bytes, int, int]:
+        if self._compressed_model is None or self._digest is None:
+            raw = self._get_raw_model_bytes()
+            if self._digest is None:
+                self._digest = hashlib.blake2b(raw, digest_size=16).digest()
+            if self._compressed_model is None:
+                self._compressed_model = zlib.compress(raw, level=6)
+            self._raw_model_bytes = None
+        return (
+            1,
+            self._compressed_model,
+            self._digest,
+            self._qs32_block_trees,
+            self._qs64_block_trees,
+        )
+
+    def __setstate__(self, state: tuple[int, bytes, bytes, int, int]) -> None:
+        _ver, compressed_bytes, digest, qs32, qs64 = state
+        cache_key = (digest, int(qs32), int(qs64))
+
+        with _PROCESS_CACHE_LOCK:
+            cached = _PROCESS_SCORER_CACHE.get(cache_key)
+            if cached is not None:
+                _PROCESS_SCORER_CACHE.move_to_end(cache_key)
+                self._copy_from_cached(cached)
+                return
+
+        raw = zlib.decompress(compressed_bytes)
+        handle = ctypes.c_void_p()
+        _check_status(
+            _LIB.lgbm_boost_create_from_string(
+                raw,
+                len(raw),
+                int(qs32),
+                int(qs64),
+                ctypes.byref(handle),
+            )
+        )
+        self._init_from_shared_handle(
+            _SharedHandle(handle),
+            qs32_block_trees=int(qs32),
+            qs64_block_trees=int(qs64),
+            compressed_model=compressed_bytes,
+            digest=digest,
+        )
+
+        with _PROCESS_CACHE_LOCK:
+            existing = _PROCESS_SCORER_CACHE.get(cache_key)
+            if existing is None:
+                _PROCESS_SCORER_CACHE[cache_key] = self
+                if len(_PROCESS_SCORER_CACHE) > _MAX_PROCESS_SCORER_CACHE:
+                    _PROCESS_SCORER_CACHE.popitem(last=False)
+            else:
+                _PROCESS_SCORER_CACHE.move_to_end(cache_key)
+                self._copy_from_cached(existing)
 
     @classmethod
     def from_model_string(
@@ -353,6 +531,19 @@ class FastEnsembleScorer:
         qs64_block_trees: int = 64,
     ) -> FastEnsembleScorer:
         encoded = model_str.encode("utf-8")
+        digest = hashlib.blake2b(encoded, digest_size=16).digest()
+        cache_key = (digest, int(qs32_block_trees), int(qs64_block_trees))
+
+        with _PROCESS_CACHE_LOCK:
+            cached = _PROCESS_SCORER_CACHE.get(cache_key)
+            if cached is not None:
+                _PROCESS_SCORER_CACHE.move_to_end(cache_key)
+                inst = cls.__new__(cls)
+                inst._copy_from_cached(cached)
+                if inst._source_model_str is None:
+                    inst._source_model_str = model_str
+                return inst
+
         handle = ctypes.c_void_p()
         _check_status(
             _LIB.lgbm_boost_create_from_string(
@@ -363,7 +554,18 @@ class FastEnsembleScorer:
                 ctypes.byref(handle),
             )
         )
-        return cls(handle)
+        inst = cls(
+            handle,
+            qs32_block_trees=qs32_block_trees,
+            qs64_block_trees=qs64_block_trees,
+            source_model_str=model_str,
+            digest=digest,
+        )
+        with _PROCESS_CACHE_LOCK:
+            _PROCESS_SCORER_CACHE[cache_key] = inst
+            if len(_PROCESS_SCORER_CACHE) > _MAX_PROCESS_SCORER_CACHE:
+                _PROCESS_SCORER_CACHE.popitem(last=False)
+        return inst
 
     @classmethod
     def from_model_file(
@@ -372,17 +574,44 @@ class FastEnsembleScorer:
         qs32_block_trees: int = 64,
         qs64_block_trees: int = 64,
     ) -> FastEnsembleScorer:
-        encoded = _os_fsencode(filepath)
+        resolved = Path(filepath).resolve()
+        raw_bytes = resolved.read_bytes()
+        digest = hashlib.blake2b(raw_bytes, digest_size=16).digest()
+        cache_key = (digest, int(qs32_block_trees), int(qs64_block_trees))
+
+        with _PROCESS_CACHE_LOCK:
+            cached = _PROCESS_SCORER_CACHE.get(cache_key)
+            if cached is not None:
+                _PROCESS_SCORER_CACHE.move_to_end(cache_key)
+                inst = cls.__new__(cls)
+                inst._copy_from_cached(cached)
+                if inst._raw_model_bytes is None and inst._compressed_model is None and inst._source_model_str is None:
+                    inst._raw_model_bytes = raw_bytes
+                return inst
+
         handle = ctypes.c_void_p()
         _check_status(
-            _LIB.lgbm_boost_create_from_file(
-                encoded,
+            _LIB.lgbm_boost_create_from_string(
+                raw_bytes,
+                len(raw_bytes),
                 int(qs32_block_trees),
                 int(qs64_block_trees),
                 ctypes.byref(handle),
             )
         )
-        return cls(handle)
+        inst = cls(
+            handle,
+            qs32_block_trees=qs32_block_trees,
+            qs64_block_trees=qs64_block_trees,
+            raw_model_bytes=raw_bytes,
+            source_filepath=resolved,
+            digest=digest,
+        )
+        with _PROCESS_CACHE_LOCK:
+            _PROCESS_SCORER_CACHE[cache_key] = inst
+            if len(_PROCESS_SCORER_CACHE) > _MAX_PROCESS_SCORER_CACHE:
+                _PROCESS_SCORER_CACHE.popitem(last=False)
+        return inst
 
     def _resolve_out_ptrs(self, n_rows: int, out: np.ndarray) -> tuple[int, int]:
         if not out.flags.c_contiguous:
@@ -522,6 +751,28 @@ class FastEnsembleScorer:
         )
 
 
+def _extract_1d_numeric_column(col_obj: Any) -> np.ndarray:
+    """Convert a 1D pandas.Series or numpy.ndarray into a C-contiguous supported 1D ndarray."""
+    if isinstance(col_obj, np.ndarray):
+        arr = col_obj
+        if arr.ndim == 1 and arr.flags.c_contiguous and arr.dtype in _COLUMN_DTYPE_CODES:
+            return arr
+        return np.ascontiguousarray(arr, dtype=np.float64).ravel()
+
+    if hasattr(col_obj, "to_numpy"):
+        col_arr = col_obj.to_numpy(copy=False)
+        if (
+            isinstance(col_arr, np.ndarray)
+            and col_arr.ndim == 1
+            and col_arr.flags.c_contiguous
+            and col_arr.dtype in _COLUMN_DTYPE_CODES
+        ):
+            return col_arr
+        return np.ascontiguousarray(col_obj.to_numpy(dtype=np.float64, na_value=np.nan))
+
+    return np.ascontiguousarray(col_obj, dtype=np.float64).ravel()
+
+
 # ============================================================================
 # High-level user-facing FastBooster API
 # ============================================================================
@@ -530,11 +781,9 @@ class FastEnsembleScorer:
 class FastBooster:
     """High-throughput exact float64 SIMD batch scorer compatible with LightGBM Booster models.
 
-    Supports loading directly from a ``lightgbm.Booster`` (or sklearn wrapper
-    ``LGBMRegressor`` / ``LGBMClassifier`` / ``LGBMRanker``), an MLflow URI or model
-    directory (via ``FastBooster.from_mlflow``), a model file path, or a LightGBM
-    model string. Fully supports numerical and categorical splits (including
-    ``pandas_categorical`` DataFrame category alignment).
+    Fully supports ``pickle``, ``cloudpickle``, ``dill``, and ``SparkContext.broadcast``
+    so instances created on a PySpark driver can be sent directly to worker UDFs without
+    ``ctypes`` pointer pickling errors, with automatic per-worker compilation caching.
     """
 
     def __init__(
@@ -548,8 +797,12 @@ class FastBooster:
         self.pandas_categorical: list[list[Any]] | None = pandas_categorical
         self._pandas_cat_indices: list[Any] | None = None
         self._pandas_identity_luts: dict[tuple[int, int], np.ndarray] = {}
-        self._model_source_path: Path | None = None
-        self._model_str_cache: str | None = None
+
+        if isinstance(model, FastBooster):
+            self._scorer = model._scorer
+            if self.pandas_categorical is None:
+                self.pandas_categorical = model.pandas_categorical
+            return
 
         if isinstance(model, FastEnsembleScorer):
             self._scorer = model
@@ -559,10 +812,26 @@ class FastBooster:
         if hasattr(model, "booster_"):
             model = model.booster_
 
-        # Support lightgbm.Booster directly
+        # Support lightgbm.Booster directly (with fast WeakKeyDictionary cache for repeated calls in UDF loops!)
         if hasattr(model, "model_to_string"):
+            cur_trees = int(model.num_trees()) if hasattr(model, "num_trees") and callable(model.num_trees) else -1
+            if pandas_categorical is None:
+                try:
+                    with _BOOSTER_WRAP_LOCK:
+                        cached_entry = _BOOSTER_WRAP_CACHE.get(model)
+                    if (
+                        cached_entry is not None
+                        and cached_entry[0] == cur_trees
+                        and cached_entry[1] == int(qs32_block_trees)
+                        and cached_entry[2] == int(qs64_block_trees)
+                    ):
+                        self._scorer = cached_entry[3]
+                        self.pandas_categorical = cached_entry[4]
+                        return
+                except TypeError:
+                    pass
+
             model_str = model.model_to_string()
-            self._model_str_cache = model_str
             if self.pandas_categorical is None:
                 pcat = getattr(model, "pandas_categorical", None)
                 if pcat is not None:
@@ -574,10 +843,20 @@ class FastBooster:
                 qs32_block_trees=qs32_block_trees,
                 qs64_block_trees=qs64_block_trees,
             )
+            try:
+                with _BOOSTER_WRAP_LOCK:
+                    _BOOSTER_WRAP_CACHE[model] = (
+                        cur_trees,
+                        int(qs32_block_trees),
+                        int(qs64_block_trees),
+                        self._scorer,
+                        self.pandas_categorical,
+                    )
+            except TypeError:
+                pass
             return
 
         if isinstance(model, Path):
-            self._model_source_path = model
             if self.pandas_categorical is None:
                 self.pandas_categorical = _load_pandas_categorical(file_path=model)
             self._scorer = FastEnsembleScorer.from_model_file(
@@ -589,7 +868,6 @@ class FastBooster:
 
         if isinstance(model, str):
             if "\nTree=" in model or model.startswith("tree\n") or model.startswith("tree\r\n"):
-                self._model_str_cache = model
                 if self.pandas_categorical is None:
                     self.pandas_categorical = _load_pandas_categorical(model_str=model)
                 self._scorer = FastEnsembleScorer.from_model_string(
@@ -598,7 +876,6 @@ class FastBooster:
                     qs64_block_trees=qs64_block_trees,
                 )
             else:
-                self._model_source_path = Path(model)
                 if self.pandas_categorical is None:
                     self.pandas_categorical = _load_pandas_categorical(file_path=model)
                 self._scorer = FastEnsembleScorer.from_model_file(
@@ -612,6 +889,18 @@ class FastBooster:
             f"Unsupported model type {type(model)!r}. Pass a lightgbm.Booster, "
             "LGBMModel, file path, or model string."
         )
+
+    def __getstate__(self) -> tuple[int, tuple[int, bytes, bytes, int, int], list[list[Any]] | None]:
+        return (1, self._scorer.__getstate__(), self.pandas_categorical)
+
+    def __setstate__(self, state: tuple[int, tuple[int, bytes, bytes, int, int], list[list[Any]] | None]) -> None:
+        _ver, scorer_state, pcat = state
+        scorer = FastEnsembleScorer.__new__(FastEnsembleScorer)
+        scorer.__setstate__(scorer_state)
+        self._scorer = scorer
+        self.pandas_categorical = pcat
+        self._pandas_cat_indices = None
+        self._pandas_identity_luts = {}
 
     @classmethod
     def from_file(
@@ -635,7 +924,7 @@ class FastBooster:
         qs32_block_trees: int = 64,
         qs64_block_trees: int = 64,
     ) -> FastBooster:
-        inst = cls(
+        return cls(
             FastEnsembleScorer.from_model_string(
                 model_str,
                 qs32_block_trees=qs32_block_trees,
@@ -643,8 +932,6 @@ class FastBooster:
             ),
             pandas_categorical=_load_pandas_categorical(model_str=model_str),
         )
-        inst._model_str_cache = model_str
-        return inst
 
     @classmethod
     def from_mlflow(
@@ -667,15 +954,7 @@ class FastBooster:
 
     def model_to_string(self) -> str:
         """Return the underlying LightGBM model text representation."""
-        if self._model_str_cache is not None:
-            return self._model_str_cache
-        if self._model_source_path is not None:
-            self._model_str_cache = self._model_source_path.read_text(encoding="utf-8")
-            return self._model_str_cache
-        raise RuntimeError(
-            "Model string is unavailable when FastBooster was constructed directly "
-            "from a low-level FastEnsembleScorer handle."
-        )
+        return self._scorer.get_model_string()
 
     def to_spark_udf(
         self,
@@ -753,11 +1032,53 @@ class FastBooster:
             lut[1:] = np.where(indexer >= 0, indexer.astype(np.float64), np.nan)
             return lut[codes + 1]
 
-        # Fallback when model has no pandas_categorical footer: use raw category codes (-1 -> NaN)
         lut = np.empty(n_cats + 1, dtype=np.float64)
         lut[0] = np.nan
         lut[1:] = np.arange(n_cats, dtype=np.float64)
         return lut[codes + 1]
+
+    def _prepare_named_columns(
+        self,
+        get_col_fn: Any,
+        shared_numeric_cache: dict[str, np.ndarray] | None = None,
+    ) -> tuple[list[np.ndarray], int]:
+        if not self.feature_names or len(self.feature_names) != self.num_features:
+            raise ValueError(
+                "Model does not contain feature_names metadata required for name-based alignment."
+            )
+
+        series_list = [get_col_fn(name) for name in self.feature_names]
+        cat_count = sum(
+            1 for s in series_list if getattr(getattr(s, "dtype", None), "name", "") == "category"
+        )
+        if self.pandas_categorical is not None and cat_count != len(self.pandas_categorical):
+            raise ValueError(
+                "train and valid dataset categorical_feature do not match: "
+                f"expected {len(self.pandas_categorical)} pandas category columns, got {cat_count}"
+            )
+
+        cols: list[np.ndarray] = []
+        cat_ord_idx = 0
+        n_rows = 0
+        for name, col_obj in zip(self.feature_names, series_list):
+            dt_name = getattr(getattr(col_obj, "dtype", None), "name", "")
+            if dt_name == "category":
+                arr = self._encode_pandas_categorical_column(cat_ord_idx, col_obj)
+                cat_ord_idx += 1
+            elif shared_numeric_cache is not None:
+                cached_arr = shared_numeric_cache.get(name)
+                if cached_arr is None:
+                    cached_arr = _extract_1d_numeric_column(col_obj)
+                    shared_numeric_cache[name] = cached_arr
+                arr = cached_arr
+            else:
+                arr = _extract_1d_numeric_column(col_obj)
+
+            if not cols:
+                n_rows = arr.shape[0]
+            cols.append(arr)
+
+        return cols, n_rows
 
     def _allocate_or_validate_out(
         self,
@@ -796,16 +1117,18 @@ class FastBooster:
         num_threads: int = 0,
         isa: str = "auto",
         kernel: str = "auto",
+        align_features: bool = False,
         dtype: Any = np.float64,
         out: np.ndarray | None = None,
     ) -> np.ndarray:
         """Score a batch of samples using exact float64 SIMD tree evaluation.
 
-        Returns a ``float64`` NumPy array by default (matching ``lightgbm.Booster.predict``),
-        or ``float32`` when ``dtype=np.float32`` is requested.
-        Accepts ``numpy.ndarray`` (row-major, Fortran-major, or strided views)
-        and ``pandas.DataFrame`` (zero-copy per-column extraction with full
-        ``pandas_categorical`` category alignment).
+        Accepts:
+        - ``numpy.ndarray`` (row-major, Fortran-major, or strided views)
+        - ``pandas.DataFrame`` (zero-copy per-column extraction; set ``align_features=True``
+          to select ``self.feature_names`` by name without copying via ``df.loc[:, ...]``)
+        - ``Mapping[str, pd.Series | np.ndarray]`` (zero-copy dict of columns, ideal inside
+          PySpark ``@F.pandas_udf`` ``*args`` without calling ``pd.concat``!)
         """
         # 1. Fast path for numpy.ndarray
         if isinstance(data, np.ndarray):
@@ -820,7 +1143,6 @@ class FastBooster:
             if n_rows == 0:
                 return out_arr
 
-            # Row-contiguous float64 (zero copy, streamed by L2 tiles)
             if arr.dtype == np.float64 and (n_cols <= 1 or arr.strides[1] == 8):
                 self._scorer.predict_f64(
                     arr,
@@ -834,7 +1156,6 @@ class FastBooster:
                 )
                 return out_arr
 
-            # Row-contiguous float32 (zero copy)
             if arr.dtype == np.float32 and (n_cols <= 1 or arr.strides[1] == 4):
                 self._scorer.predict_f32(
                     arr,
@@ -848,7 +1169,6 @@ class FastBooster:
                 )
                 return out_arr
 
-            # Fortran-order (column-contiguous) ndarray -> zero-copy columnar path!
             if arr.strides[0] == arr.itemsize and arr.dtype in _COLUMN_DTYPE_CODES:
                 cols = [arr[:, j] for j in range(n_cols)]
                 self._scorer.predict_columnar(
@@ -863,7 +1183,6 @@ class FastBooster:
                 )
                 return out_arr
 
-            # General fallback (e.g. non-contiguous or float16/uint64/object): cast to C-contiguous float64
             arr_f64 = np.ascontiguousarray(arr, dtype=np.float64)
             self._scorer.predict_f64(
                 arr_f64,
@@ -877,11 +1196,42 @@ class FastBooster:
             )
             return out_arr
 
-        # 2. Zero-copy columnar path for pandas.DataFrame (avoids full float64 matrix copy!)
+        # 2. Zero-concat dict / Mapping of named 1D Series or arrays (`{col_name: series}`)
+        if isinstance(data, Mapping):
+            cols, n_rows = self._prepare_named_columns(lambda name: data[name])
+            out_arr = self._allocate_or_validate_out(n_rows, out, dtype)
+            if n_rows > 0:
+                self._scorer.predict_columnar(
+                    cols,
+                    out_arr,
+                    start_iteration,
+                    num_iteration,
+                    raw_score,
+                    num_threads,
+                    isa,
+                    kernel,
+                )
+            return out_arr
+
+        # 3. Zero-copy columnar path for pandas.DataFrame (avoids full float64 matrix copy!)
         if hasattr(data, "dtypes") and hasattr(data, "shape") and hasattr(data, "iloc"):
             n_rows, n_cols = data.shape
             out_arr = self._allocate_or_validate_out(n_rows, out, dtype)
             if n_rows == 0:
+                return out_arr
+
+            if align_features:
+                cols, _ = self._prepare_named_columns(lambda name: data[name])
+                self._scorer.predict_columnar(
+                    cols,
+                    out_arr,
+                    start_iteration,
+                    num_iteration,
+                    raw_score,
+                    num_threads,
+                    isa,
+                    kernel,
+                )
                 return out_arr
 
             dtypes = list(data.dtypes)
@@ -902,15 +1252,7 @@ class FastBooster:
                     cols.append(col_arr)
                     continue
 
-                col_arr = series.to_numpy(copy=False)
-                if (
-                    not isinstance(col_arr, np.ndarray)
-                    or not col_arr.flags.c_contiguous
-                    or col_arr.dtype not in _COLUMN_DTYPE_CODES
-                ):
-                    # Nullable Arrow/Extension integer/float column -> convert just this 1D column to float64
-                    col_arr = np.ascontiguousarray(series.to_numpy(dtype=np.float64, na_value=np.nan))
-                cols.append(col_arr)
+                cols.append(_extract_1d_numeric_column(series))
 
             self._scorer.predict_columnar(
                 cols,
@@ -924,7 +1266,7 @@ class FastBooster:
             )
             return out_arr
 
-        # 3. Generic iterable / list-of-lists fallback
+        # 4. Generic iterable / list-of-lists fallback
         arr_f64 = np.ascontiguousarray(data, dtype=np.float64)
         if arr_f64.ndim == 1:
             arr_f64 = arr_f64.reshape(1, -1)
@@ -940,4 +1282,247 @@ class FastBooster:
                 isa,
                 kernel,
             )
+        return out_arr
+
+
+# ============================================================================
+# Multi-model / CV-Fold Ensemble Scorer (FastEnsemble)
+# ============================================================================
+
+
+class FastEnsemble:
+    """High-throughput multi-model (CV fold) ensemble scorer with shared column extraction.
+
+    Eliminates ``pd.concat``, repeated ``X.loc[:, model.feature_names]`` DataFrame copies,
+    and per-batch C++ recompilation when averaging predictions across K LightGBM models.
+    Fully picklable via ``pickle``, ``cloudpickle``, ``dill``, and ``SparkContext.broadcast``.
+    """
+
+    def __init__(
+        self,
+        models: Sequence[Any],
+        *,
+        weights: Sequence[float] | None = None,
+        normalize_weights: bool = True,
+        qs32_block_trees: int = 64,
+        qs64_block_trees: int = 64,
+    ) -> None:
+        if not models:
+            raise ValueError("FastEnsemble requires at least one model")
+
+        self.models: tuple[FastBooster, ...] = tuple(
+            m
+            if isinstance(m, FastBooster)
+            else FastBooster(
+                m,
+                qs32_block_trees=qs32_block_trees,
+                qs64_block_trees=qs64_block_trees,
+            )
+            for m in models
+        )
+
+        k0 = self.models[0].num_outputs
+        for idx, m in enumerate(self.models[1:], start=1):
+            if m.num_outputs != k0:
+                raise ValueError(
+                    f"All models in FastEnsemble must have identical num_outputs; "
+                    f"model 0 has {k0}, model {idx} has {m.num_outputs}"
+                )
+
+        if weights is None:
+            w = np.full(len(self.models), 1.0 / len(self.models), dtype=np.float64)
+        else:
+            if len(weights) != len(self.models):
+                raise ValueError(
+                    f"weights length ({len(weights)}) must match models length ({len(self.models)})"
+                )
+            w = np.asarray(weights, dtype=np.float64).copy()
+            if normalize_weights:
+                w_sum = float(np.sum(w))
+                if w_sum == 0.0:
+                    raise ValueError("Sum of weights cannot be zero when normalize_weights=True")
+                w /= w_sum
+        self.weights: tuple[float, ...] = tuple(float(x) for x in w)
+
+        seen: set[str] = set()
+        union_feats: list[str] = []
+        for m in self.models:
+            for fname in m.feature_names:
+                if fname not in seen:
+                    seen.add(fname)
+                    union_feats.append(fname)
+        self.feature_names: list[str] = union_feats
+
+    @property
+    def num_models(self) -> int:
+        return len(self.models)
+
+    @property
+    def num_outputs(self) -> int:
+        return self.models[0].num_outputs
+
+    def to_spark_udf(
+        self,
+        spark: Any,
+        *,
+        result_type: str = "double",
+        num_threads: int = 1,
+        raw_score: bool = False,
+    ) -> Any:
+        """Create a broadcast-backed PySpark ``pandas_udf`` scoring all CV folds in one pass."""
+        from .spark import spark_udf
+
+        return spark_udf(
+            spark,
+            self,
+            result_type=result_type,
+            num_threads=num_threads,
+            raw_score=raw_score,
+        )
+
+    def predict(
+        self,
+        data: Any,
+        start_iteration: int = 0,
+        num_iteration: int = -1,
+        raw_score: bool = False,
+        *,
+        num_threads: int = 0,
+        isa: str = "auto",
+        kernel: str = "auto",
+        align_features: bool = True,
+        dtype: Any = np.float64,
+        out: np.ndarray | None = None,
+    ) -> np.ndarray:
+        """Compute weighted/averaged predictions across all ensemble models.
+
+        When ``data`` is a ``pandas.DataFrame`` or ``dict[str, Series | ndarray]`` and
+        ``align_features=True`` (default), each model selects its own ``model.feature_names``
+        by name while sharing extracted 1D numeric column buffers across all models
+        (zero ``X.loc[:, model.feature_names]`` DataFrame copies!).
+        """
+        out_dtype = np.dtype(dtype)
+        if out_dtype not in (np.dtype(np.float64), np.dtype(np.float32)):
+            raise ValueError(f"dtype must be float64 or float32, got {out_dtype}")
+
+        # Single-model shortcut
+        if len(self.models) == 1 and self.weights[0] == 1.0:
+            use_align = align_features and (
+                isinstance(data, Mapping)
+                or (
+                    hasattr(data, "columns")
+                    and bool(self.models[0].feature_names)
+                    and set(self.models[0].feature_names).issubset(set(data.columns))
+                )
+            )
+            return self.models[0].predict(
+                data,
+                start_iteration=start_iteration,
+                num_iteration=num_iteration,
+                raw_score=raw_score,
+                num_threads=num_threads,
+                isa=isa,
+                kernel=kernel,
+                align_features=use_align,
+                dtype=out_dtype,
+                out=out,
+            )
+
+        # Shared column-extraction fast path for DataFrame or dict[str, Series/ndarray]
+        is_mapping = isinstance(data, Mapping)
+        is_df = hasattr(data, "dtypes") and hasattr(data, "shape") and hasattr(data, "columns")
+
+        can_align_named = False
+        if is_mapping:
+            can_align_named = True
+        elif is_df and align_features and all(bool(m.feature_names) for m in self.models):
+            avail_cols = set(data.columns)
+            can_align_named = all(set(m.feature_names).issubset(avail_cols) for m in self.models)
+
+        if can_align_named:
+            get_col = (lambda name: data[name])
+            shared_num_cache: dict[str, np.ndarray] = {}
+
+            first_cols, n_rows = self.models[0]._prepare_named_columns(get_col, shared_num_cache)
+            out_arr = self.models[0]._allocate_or_validate_out(n_rows, out, out_dtype)
+            if n_rows == 0:
+                return out_arr
+
+            k = self.num_outputs
+            acc_shape = (n_rows,) if k == 1 else (n_rows, k)
+            acc = out_arr if out_arr.dtype == np.float64 else np.empty(acc_shape, dtype=np.float64)
+            fold_buf = np.empty(acc_shape, dtype=np.float64)
+
+            self.models[0]._scorer.predict_columnar(
+                first_cols,
+                fold_buf,
+                start_iteration,
+                num_iteration,
+                raw_score,
+                num_threads,
+                isa,
+                kernel,
+            )
+            np.multiply(fold_buf, self.weights[0], out=acc)
+
+            for m, w in zip(self.models[1:], self.weights[1:]):
+                m_cols, _ = m._prepare_named_columns(get_col, shared_num_cache)
+                m._scorer.predict_columnar(
+                    m_cols,
+                    fold_buf,
+                    start_iteration,
+                    num_iteration,
+                    raw_score,
+                    num_threads,
+                    isa,
+                    kernel,
+                )
+                if w == 1.0:
+                    acc += fold_buf
+                else:
+                    acc += fold_buf * w
+
+            if out_arr.dtype == np.float32:
+                out_arr[:] = acc
+            return out_arr
+
+        # General ndarray / positional DataFrame path
+        first_pred = self.models[0].predict(
+            data,
+            start_iteration=start_iteration,
+            num_iteration=num_iteration,
+            raw_score=raw_score,
+            num_threads=num_threads,
+            isa=isa,
+            kernel=kernel,
+            dtype=np.float64,
+        )
+        n_rows = first_pred.shape[0]
+        out_arr = self.models[0]._allocate_or_validate_out(n_rows, out, out_dtype)
+        if n_rows == 0:
+            return out_arr
+
+        acc = out_arr if out_arr.dtype == np.float64 else np.empty_like(first_pred, dtype=np.float64)
+        np.multiply(first_pred, self.weights[0], out=acc)
+        fold_buf = first_pred
+
+        for m, w in zip(self.models[1:], self.weights[1:]):
+            m.predict(
+                data,
+                start_iteration=start_iteration,
+                num_iteration=num_iteration,
+                raw_score=raw_score,
+                num_threads=num_threads,
+                isa=isa,
+                kernel=kernel,
+                dtype=np.float64,
+                out=fold_buf,
+            )
+            if w == 1.0:
+                acc += fold_buf
+            else:
+                acc += fold_buf * w
+
+        if out_arr.dtype == np.float32:
+            out_arr[:] = acc
         return out_arr

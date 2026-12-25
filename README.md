@@ -64,16 +64,16 @@ Measured on a `1,000`-tree, `100`-feature binary classification ensemble (`5% Na
 ### From PyPI (Single Universal Precompiled Binary Wheel per OS/Arch — No Compiler Needed)
 
 Precompiled Python-version-independent (`py3-none`) C++ SIMD wheels (`AVX-512` + `AVX2` + `Scalar` with runtime CPUID dispatch) are published to **PyPI** and attached directly to **[GitHub Releases](https://github.com/1orgar/lgbm-boost/releases)** — **just 1 `.whl` file per OS/CPU architecture** covering all Python `3.9+` versions:
-- **Linux `x86_64`**: `lgbm_boost-0.3.0-py3-none-manylinux_2_17_x86_64.manylinux2014_x86_64.whl` (compatible out-of-the-box with **Oracle Linux 8 (`ol8`)**, **Oracle Linux 9 (`ol9`)**, RHEL/Alma/Rocky 8 & 9, Debian, and Ubuntu across Python `3.9`–`3.15+`, even with older system `pip`)
-- **Linux `aarch64`**: `lgbm_boost-0.3.0-py3-none-manylinux_2_28_aarch64.whl`
-- **macOS (`arm64` & `x86_64`)**: `lgbm_boost-0.3.0-py3-none-macosx_11_0_arm64.whl` / `x86_64.whl`
-- **Windows (`AMD64`)**: `lgbm_boost-0.3.0-py3-none-win_amd64.whl`
+- **Linux `x86_64`**: `lgbm_boost-0.3.1-py3-none-manylinux_2_17_x86_64.manylinux2014_x86_64.whl` (compatible out-of-the-box with **Oracle Linux 8 (`ol8`)**, **Oracle Linux 9 (`ol9`)**, RHEL/Alma/Rocky 8 & 9, Debian, and Ubuntu across Python `3.9`–`3.15+`, even with older system `pip`)
+- **Linux `aarch64`**: `lgbm_boost-0.3.1-py3-none-manylinux_2_28_aarch64.whl`
+- **macOS (`arm64` & `x86_64`)**: `lgbm_boost-0.3.1-py3-none-macosx_11_0_arm64.whl` / `x86_64.whl`
+- **Windows (`AMD64`)**: `lgbm_boost-0.3.1-py3-none-win_amd64.whl`
 
 ```bash
 pip install lgbm-boost
 
 # Or install the single universal x86_64 .whl on air-gapped OL8 / OL9 servers (works on any Python 3.9+):
-pip install --only-binary=:all: ./lgbm_boost-0.3.0-py3-none-manylinux_2_17_x86_64.manylinux2014_x86_64.whl
+pip install --only-binary=:all: ./lgbm_boost-0.3.1-py3-none-manylinux_2_17_x86_64.manylinux2014_x86_64.whl
 ```
 
 ### From GitHub / Source
@@ -119,16 +119,31 @@ scores = fast_model.predict(
 
 *(Note: Piecewise linear leaf models with `linear_tree=True` are not supported in the standalone engine; when integrated into a LightGBM fork via `fork_integration/`, unsupported models transparently fall back to LightGBM's stock predictor.)*
 
-### MLflow & PySpark Integration
+### MLflow, PySpark & CV-Fold `FastEnsemble` Integration
 
-`lgbm_boost.spark` provides a drop-in replacement for `mlflow.pyfunc.spark_udf` that broadcasts a `zlib`-compressed model string once, caches the compiled `FastBooster` per Spark Python worker across partitions, and avoids OpenMP thread oversubscription on YARN/Kubernetes executors (`num_threads=1` per task):
+`FastBooster` and `FastEnsemble` are **natively serializable** with `pickle`, `cloudpickle`, `dill`, and `SparkContext.broadcast` (`zlib`-compressed model state + automatic per-worker LRU compilation cache on executors, zero `ctypes` pointer errors):
 
 ```python
+import pandas as pd
 import pyspark.sql.functions as F
+from lgbm_boost import FastEnsemble
 from lgbm_boost.spark import spark_udf
 
+# 1. Drop-in replacement for mlflow.pyfunc.spark_udf (single model, MLflow URI, or list of CV fold models)
 predict_udf = spark_udf(spark, "models:/my_lgbm_model/3", result_type="double", num_threads=1)
 df_scored = df.withColumn("score", predict_udf(F.struct(*map(F.col, feature_names))))
+
+# 2. Custom multi-fold CV @F.pandas_udf without pd.concat or X.loc[:, model.feature_names] copies
+bc_ensemble = spark.sparkContext.broadcast(FastEnsemble(list_models))
+
+@F.pandas_udf("double")
+def predict_boost(*args: pd.Series) -> pd.Series:
+    cols = {
+        name: (s.fillna(fillna_dict[name]) if name in fillna_dict else s)
+        for name, s in zip(list_feats, args)
+    }
+    preds = bc_ensemble.value.predict(cols, num_threads=1)
+    return pd.Series(preds, index=args[0].index)
 ```
 
 ---

@@ -1,8 +1,11 @@
 from __future__ import annotations
 
+import copy
+import pickle
+
 import numpy as np
 
-from lgbm_boost import FastBooster, detect_best_isa, is_isa_available
+from lgbm_boost import FastBooster, FastEnsemble, detect_best_isa, is_isa_available
 
 SAMPLE_BINARY_MODEL = """tree
 version=v4
@@ -95,3 +98,12 @@ def test_wheel_standalone_binary_and_isa_consistency() -> None:
         p_avx512_ct = fb.predict(X, isa="avx512", kernel="compact")
         np.testing.assert_allclose(p_avx512, p_scalar_qs, rtol=1e-14, atol=1e-14)
         np.testing.assert_allclose(p_avx512_ct, p_scalar_ct, rtol=1e-14, atol=1e-14)
+
+    # Verify native pickling, deepcopy, worker compilation cache, and FastEnsemble
+    fb_unpickled = pickle.loads(pickle.dumps(fb))
+    fb_copied = copy.deepcopy(fb)
+    np.testing.assert_allclose(fb_unpickled.predict(X, num_threads=1), p_auto, rtol=1e-14, atol=1e-14)
+    np.testing.assert_allclose(fb_copied.predict(X, num_threads=1), p_auto, rtol=1e-14, atol=1e-14)
+
+    ens = pickle.loads(pickle.dumps(FastEnsemble([fb, fb_unpickled])))
+    np.testing.assert_allclose(ens.predict(X, num_threads=1), p_auto, rtol=1e-14, atol=1e-14)

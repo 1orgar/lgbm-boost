@@ -4,7 +4,7 @@ build-backend = "scikit_build_core.build"
 
 [project]
 name = "lgbm-boost"
-version = "0.3.0"
+version = "0.3.1"
 description = "High-throughput exact float64 SIMD batch inference engine for LightGBM models (numerical & categorical splits, V-QuickScorer & AVX2/AVX-512)"
 readme = "README.md"
 license = { text = "MIT" }
@@ -53,6 +53,8 @@ dev = [
     "scikit-learn>=1.3",
     "pytest>=8.0",
     "hypothesis>=6.0",
+    "cloudpickle>=2.2",
+    "dill>=0.3.7",
 ]
 
 [tool.scikit-build]

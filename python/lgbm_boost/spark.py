@@ -1,4 +1,4 @@
-"""Drop-in MLflow & PySpark integration helpers for ``lgbm_boost.FastBooster``.
+"""Drop-in MLflow & PySpark integration helpers for ``lgbm_boost.FastBooster`` & ``FastEnsemble``.
 
 All external dependencies (``mlflow``, ``pyspark``, ``pandas``, ``dill``, ``cloudpickle``)
 are imported lazily so ``lgbm_boost`` keeps zero hard dependencies beyond ``numpy``.
@@ -7,7 +7,7 @@ are imported lazily so ``lgbm_boost`` keeps zero hard dependencies beyond ``nump
 from __future__ import annotations
 
 from collections import OrderedDict
-from collections.abc import Iterator
+from collections.abc import Iterator, Sequence
 from pathlib import Path
 import pickle
 from typing import Any
@@ -15,7 +15,7 @@ import zlib
 
 import numpy as np
 
-from . import FastBooster
+from . import FastBooster, FastEnsemble
 
 __all__ = [
     "extract_model_string_from_mlflow",
@@ -25,7 +25,7 @@ __all__ = [
 # Per-Python-worker LRU cache on Spark executors so reused Python workers
 # (`spark.python.worker.reuse=true`) compile `FastBooster` only ONCE per executor!
 _WORKER_BOOSTER_CACHE: OrderedDict[int, FastBooster] = OrderedDict()
-_MAX_WORKER_CACHE_ENTRIES = 8
+_MAX_WORKER_CACHE_ENTRIES = 16
 
 
 def _get_or_compile_worker_booster(bc_id: int, compressed_bytes: bytes) -> FastBooster:
@@ -47,7 +47,6 @@ def _extract_booster_model_string_from_object(obj: Any) -> str:
     if isinstance(obj, FastBooster):
         return obj.model_to_string()
 
-    # Unwrap common custom model wrappers or sklearn Pipelines safely
     if hasattr(obj, "steps") and isinstance(obj.steps, list):
         if len(obj.steps) != 1:
             raise ValueError(
@@ -70,13 +69,11 @@ def _extract_booster_model_string_from_object(obj: Any) -> str:
 
 
 def _load_serialized_file_to_model_string(file_path: Path) -> str:
-    # 1. Check if it is already a plain text LightGBM model (.lgb / .txt / model.lgb)
     with file_path.open("rb") as f:
         head = f.read(256)
     if head.startswith((b"tree\n", b"tree\r\n")) or b"\nTree=" in head:
         return file_path.read_text(encoding="utf-8")
 
-    # 2. Otherwise unpickle via standard pickle -> cloudpickle -> dill
     raw = file_path.read_bytes()
     loaders = [pickle.loads]
     try:
@@ -132,13 +129,11 @@ def extract_model_string_from_mlflow(
     if not local_path.is_dir():
         raise FileNotFoundError(f"MLflow artifact path does not exist: {local_path}")
 
-    # Prefer direct LightGBM text artifacts (`model.lgb`, `model.txt`) — zero pickle needed!
     for direct_name in ("model.lgb", "model.txt", "lgb_model.txt"):
         cand = local_path / direct_name
         if cand.is_file():
             return _load_serialized_file_to_model_string(cand)
 
-    # Parse `MLmodel` metadata if available to find `data:` / `pickled_model:` filename
     mlmodel_file = local_path / "MLmodel"
     if mlmodel_file.is_file():
         for raw_line in mlmodel_file.read_text(encoding="utf-8").splitlines():
@@ -150,7 +145,6 @@ def extract_model_string_from_mlflow(
                     if cand.is_file():
                         return _load_serialized_file_to_model_string(cand)
 
-    # Fallback: scan common extensions in directory
     for pattern in ("*.lgb", "*.txt", "*.pkl", "*.pickle", "*.dill"):
         matches = [
             p
@@ -167,7 +161,7 @@ def extract_model_string_from_mlflow(
 
 def spark_udf(
     spark: Any,
-    model: str | Path | FastBooster | Any,
+    model: str | Path | FastBooster | FastEnsemble | Sequence[Any] | Any,
     *,
     result_type: str = "double",
     num_threads: int = 1,
@@ -178,57 +172,56 @@ def spark_udf(
 ) -> Any:
     """Drop-in high-speed replacement for ``mlflow.pyfunc.spark_udf(spark, model_uri, result_type='double')``.
 
-    Usage with existing ``score_mlflow`` (`F.struct(*map(F.col, feature_names))`):
-    ```python
-    from lgbm_boost.spark import spark_udf
-
-    udf_model_creator = lambda spark: spark_udf(spark, model_uri, result_type="double")
-    ```
-
-    Key advantages over ``mlflow.pyfunc.spark_udf``:
-    - Downloads MLflow artifacts **once** on the driver and broadcasts ``zlib``-compressed
-      LightGBM model text (~5x smaller RPC payload).
-    - Compiles ``FastBooster`` **once per Spark Python worker** (cached across Arrow batches
-      and reused partitions), eliminating per-task MLflow environment/pyfunc overhead.
-    - Defaults to ``num_threads=1`` per Spark task to prevent OpenMP thread oversubscription
-      across YARN executors while running 512-bit/256-bit SIMD (`AVX-512` / `AVX2`).
+    Accepts a single model (MLflow URI, file path, ``Booster``, ``LGBMModel``, ``FastBooster``)
+    OR a ``FastEnsemble`` / list of CV-fold models!
     """
     import pandas as pd
     import pyspark.sql.functions as F  # type: ignore[import-not-found]
 
-    if isinstance(model, FastBooster):
-        model_str = model.model_to_string()
+    scorer_obj: FastBooster | FastEnsemble
+    if isinstance(model, (FastBooster, FastEnsemble)):
+        scorer_obj = model
+    elif isinstance(model, Sequence) and not isinstance(model, (str, bytes, Path)):
+        scorer_obj = FastEnsemble(model)
     elif hasattr(model, "model_to_string") or hasattr(model, "booster_"):
-        model_str = _extract_booster_model_string_from_object(model)
+        scorer_obj = FastBooster(model)
     else:
         model_str = extract_model_string_from_mlflow(model, dst_path=dst_path)
+        scorer_obj = FastBooster.from_string(model_str)
 
-    # Validate model compiles cleanly on driver before submitting Spark stages
-    driver_fb = FastBooster.from_string(model_str)
-    if driver_fb.num_outputs != 1 and result_type in ("double", "float"):
+    if scorer_obj.num_outputs != 1 and result_type in ("double", "float"):
         raise ValueError(
-            f"Model produces {driver_fb.num_outputs} outputs per row; "
+            f"Model produces {scorer_obj.num_outputs} outputs per row; "
             f"use result_type='array<{result_type}>' instead of {result_type!r}."
         )
 
-    compressed = zlib.compress(model_str.encode("utf-8"), level=6)
-    bc_payload = spark.sparkContext.broadcast(compressed)
-    bc_id = int(bc_payload.id)
-    out_np_dtype = np.float32 if "float" in str(result_type).lower() and "double" not in str(result_type).lower() else np.float64
-    is_array_output = driver_fb.num_outputs > 1
+    # FastBooster and FastEnsemble are now natively picklable with zlib compression
+    # and hit the per-worker _PROCESS_SCORER_CACHE automatically on unpickle!
+    bc_scorer = spark.sparkContext.broadcast(scorer_obj)
+    out_np_dtype = (
+        np.float32
+        if "float" in str(result_type).lower() and "double" not in str(result_type).lower()
+        else np.float64
+    )
+    is_array_output = scorer_obj.num_outputs > 1
+
+    if isinstance(scorer_obj, FastBooster):
+        has_pcat = scorer_obj.pandas_categorical is not None and len(scorer_obj.pandas_categorical) > 0
+    else:
+        has_pcat = any(
+            m.pandas_categorical is not None and len(m.pandas_categorical) > 0
+            for m in scorer_obj.models
+        )
 
     @F.pandas_udf(result_type)
     def _predict_iter(batch_iter: Iterator[pd.DataFrame]) -> Iterator[pd.Series]:
-        fb = _get_or_compile_worker_booster(bc_id, bc_payload.value)
-        has_pcat = fb.pandas_categorical is not None and len(fb.pandas_categorical) > 0
+        worker_model = bc_scorer.value
 
         for pdf in batch_iter:
             if len(pdf) == 0:
                 yield pd.Series([], dtype=out_np_dtype if not is_array_output else object)
                 continue
 
-            # Spark Arrow converts StringType struct fields to object/string Series rather than
-            # pd.Categorical; if the model expects pandas_categorical columns, convert string cols.
             if has_pcat:
                 str_cols = [
                     c
@@ -241,7 +234,7 @@ def spark_udf(
                     for c in str_cols:
                         pdf[c] = pdf[c].astype("category")
 
-            preds = fb.predict(
+            preds = worker_model.predict(
                 pdf,
                 start_iteration=start_iteration,
                 num_iteration=num_iteration,
